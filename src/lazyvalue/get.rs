@@ -190,6 +190,7 @@ where
 ///
 /// If a key is unknown, the value at the corresponding position in `Vec` will be None.
 /// If json is invalid, or the field not be found, it will return a err.
+/// Recursively traversed JSON containers are limited to 255 nesting levels.
 ///
 /// # Safety
 /// The JSON must be valid and well-formed, otherwise it may return unexpected result.
@@ -421,6 +422,7 @@ where
 ///
 /// If a key is unknown, the value at the corresponding position in `Vec` will be None.  
 /// If json is invalid, or the field not be found, it will return a err.
+/// Recursively traversed JSON containers are limited to 255 nesting levels.
 ///
 /// # Examples
 /// ```
@@ -671,5 +673,121 @@ mod test {
             assert_eq!(many[6].as_ref().unwrap().as_raw_str(), "{\n                \"b\": [0, 1, true],\n                \"a\": {\n                    \"a_b\":{\n                        \"a_b_c\":\"hello, world!\"\n                    },\n                    \"a_a\": [0, 1, 2]\n                }\n            }");
             assert!(many[7].is_none())
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_get_many_recursion_depth_limit() {
+        // Debug SIMD frames are large; release should remain safe on a small worker-thread stack.
+        let stack_size = if cfg!(debug_assertions) {
+            64 * 1024 * 1024
+        } else {
+            1024 * 1024
+        };
+        std::thread::Builder::new()
+            .name("test_get_many_recursion_depth_limit".to_string())
+            .stack_size(stack_size)
+            .spawn(|| {
+                fn assert_recursion_limit<T>(result: Result<T>) {
+                    let err = match result {
+                        Ok(_) => panic!("expected recursion limit error"),
+                        Err(err) => err,
+                    };
+                    assert!(matches!(
+                        err.error_code(),
+                        crate::error::ErrorCode::RecursionLimitExceeded
+                    ));
+                }
+
+                fn assert_first_raw(result: Result<Vec<Option<LazyValue<'_>>>>, expected: &str) {
+                    assert_eq!(result.unwrap()[0].as_ref().unwrap().as_raw_str(), expected);
+                }
+
+                fn assert_type_mismatch<T>(result: Result<T>) {
+                    let err = match result {
+                        Ok(_) => panic!("expected type mismatch error"),
+                        Err(err) => err,
+                    };
+                    assert!(err.is_unmatched_type());
+                }
+
+                const MAX_GET_MANY_DEPTH: usize = crate::parser::MAX_GET_MANY_DEPTH;
+                let too_deep = MAX_GET_MANY_DEPTH + 1;
+                let json = format!("{}0{}", "[".repeat(too_deep), "]".repeat(too_deep));
+
+                // Selecting the whole value exercises the recursive checked JSON skip.
+                let mut root_tree = PointerTree::new();
+                root_tree.add_path(std::iter::empty::<usize>());
+                assert_recursion_limit(get_many(&json, &root_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&json, &root_tree) });
+
+                // Matching every array level exercises recursive PointerTree traversal.
+                let mut deep_tree = PointerTree::new();
+                deep_tree.add_path(vec![0usize; too_deep]);
+                assert_recursion_limit(get_many(&json, &deep_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&json, &deep_tree) });
+
+                // The path traversal and terminal value skip must share one depth budget.
+                let mut partial_tree = PointerTree::new();
+                partial_tree.add_path(vec![0usize; MAX_GET_MANY_DEPTH / 2]);
+                assert_recursion_limit(get_many(&json, &partial_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&json, &partial_tree) });
+
+                let object_json =
+                    format!("{}0{}", r#"{"a":"#.repeat(too_deep), "}".repeat(too_deep));
+                assert_recursion_limit(get_many(&object_json, &root_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&object_json, &root_tree) });
+
+                let mut object_tree = PointerTree::new();
+                object_tree.add_path(vec!["a"; too_deep]);
+                assert_recursion_limit(get_many(&object_json, &object_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&object_json, &object_tree) });
+
+                // Type mismatches validate the actual container through peek_invalid_type.
+                assert_recursion_limit(get_many(&json, &object_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&json, &object_tree) });
+                assert_recursion_limit(get_many(&object_json, &deep_tree));
+                assert_recursion_limit(unsafe { get_many_unchecked(&object_json, &deep_tree) });
+
+                // Checked get_many also needs to limit an unmatched, deeply nested value.
+                let ignored_json = format!(r#"{{"ignored":{json},"wanted":1}}"#);
+                let mut wanted_tree = PointerTree::new();
+                wanted_tree.add_path(["wanted"]);
+                assert_recursion_limit(get_many(&ignored_json, &wanted_tree));
+                assert_first_raw(
+                    unsafe { get_many_unchecked(&ignored_json, &wanted_tree) },
+                    "1",
+                );
+
+                let ignored_json = format!("[{json},1]");
+                let mut wanted_tree = PointerTree::new();
+                wanted_tree.add_path([1usize]);
+                assert_recursion_limit(get_many(&ignored_json, &wanted_tree));
+                assert_first_raw(
+                    unsafe { get_many_unchecked(&ignored_json, &wanted_tree) },
+                    "1",
+                );
+
+                // A value exactly at the limit is still accepted.
+                let json = format!(
+                    "{}0{}",
+                    "[".repeat(MAX_GET_MANY_DEPTH),
+                    "]".repeat(MAX_GET_MANY_DEPTH)
+                );
+                let mut tree = PointerTree::new();
+                tree.add_path(vec![0usize; MAX_GET_MANY_DEPTH]);
+                assert_first_raw(get_many(&json, &root_tree), &json);
+                assert_first_raw(get_many(&json, &tree), "0");
+                assert_first_raw(unsafe { get_many_unchecked(&json, &tree) }, "0");
+
+                // A path past the scalar leaf must keep the original type-mismatch error.
+                let mut too_long_tree = PointerTree::new();
+                too_long_tree.add_path(vec![0usize; too_deep]);
+                assert_type_mismatch(get_many(&json, &too_long_tree));
+                assert_type_mismatch(unsafe { get_many_unchecked(&json, &too_long_tree) });
+            })
+            .expect("failed to spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
 }

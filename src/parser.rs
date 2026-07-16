@@ -100,6 +100,8 @@ impl<'b, 'c> Deref for ParsedSlice<'b, 'c> {
 }
 
 pub(crate) const DEFAULT_KEY_BUF_CAPACITY: usize = 128;
+// Keep recursive PointerTree traversal and checked value skipping within the documented limit.
+pub(crate) const MAX_GET_MANY_DEPTH: usize = u8::MAX as usize;
 pub(crate) fn as_str(data: &[u8]) -> &str {
     debug_assert!(from_utf8(data).is_ok(), "invalid utf-8 in as_str");
     unsafe { from_utf8_unchecked(data) }
@@ -1226,7 +1228,7 @@ where
     }
 
     #[inline(always)]
-    fn skip_object(&mut self) -> Result<()> {
+    fn skip_object(&mut self, remaining_depth: usize) -> Result<()> {
         match self.skip_space() {
             Some(b'}') => return Ok(()),
             Some(b'"') => {}
@@ -1237,7 +1239,7 @@ where
         loop {
             self.skip_string()?;
             self.parse_object_clo()?;
-            self.skip_one(true)?;
+            self.skip_one_with_depth(true, remaining_depth)?;
 
             match self.skip_space() {
                 Some(b'}') => return Ok(()),
@@ -1252,7 +1254,7 @@ where
     }
 
     #[inline(always)]
-    fn skip_array(&mut self) -> Result<()> {
+    fn skip_array(&mut self, remaining_depth: usize) -> Result<()> {
         match self.skip_space_peek() {
             Some(b']') => {
                 self.read.eat(1);
@@ -1263,7 +1265,7 @@ where
         }
 
         loop {
-            self.skip_one(true)?;
+            self.skip_one_with_depth(true, remaining_depth)?;
             match self.skip_space() {
                 Some(b']') => return Ok(()),
                 Some(b',') => continue,
@@ -1553,6 +1555,14 @@ where
     }
 
     pub fn skip_one(&mut self, checked: bool) -> Result<(&'de [u8], ParseStatus)> {
+        self.skip_one_with_depth(checked, usize::MAX)
+    }
+
+    fn skip_one_with_depth(
+        &mut self,
+        checked: bool,
+        remaining_depth: usize,
+    ) -> Result<(&'de [u8], ParseStatus)> {
         let ch = match self.skip_space() {
             Some(ch) => ch,
             None => return perr!(self, EofWhileParsing),
@@ -1578,14 +1588,20 @@ where
             }
             b'{' => {
                 if checked {
-                    self.skip_object()
+                    if remaining_depth == 0 {
+                        return perr!(self, RecursionLimitExceeded);
+                    }
+                    self.skip_object(remaining_depth - 1)
                 } else {
                     self.skip_container(b'{', b'}')
                 }
             }
             b'[' => {
                 if checked {
-                    self.skip_array()
+                    if remaining_depth == 0 {
+                        return perr!(self, RecursionLimitExceeded);
+                    }
+                    self.skip_array(remaining_depth - 1)
                 } else {
                     self.skip_container(b'[', b']')
                 }
@@ -1777,6 +1793,7 @@ where
         strbuf: &mut Vec<u8>,
         remain: &mut usize,
         is_safe: bool,
+        remaining_depth: usize,
     ) -> Result<()> {
         // all path has parsed
         if *remain == 0 {
@@ -1796,13 +1813,13 @@ where
         let mut status = ParseStatus::None;
         match &node.children {
             PointerTreeInner::Empty => {
-                status = self.skip_one(true)?.1;
+                status = self.skip_one_with_depth(true, remaining_depth)?.1;
             }
             PointerTreeInner::Index(midxs) => {
-                self.get_many_index(midxs, strbuf, out, remain, is_safe)?
+                self.get_many_index(midxs, strbuf, out, remain, is_safe, remaining_depth)?
             }
             PointerTreeInner::Key(mkeys) => {
-                self.get_many_keys(mkeys, strbuf, out, remain, is_safe)?
+                self.get_many_keys(mkeys, strbuf, out, remain, is_safe, remaining_depth)?
             }
         };
 
@@ -1825,13 +1842,22 @@ where
         out: &mut Vec<Option<LazyValue<'de>>>,
         remain: &mut usize,
         checked: bool,
+        remaining_depth: usize,
     ) -> Result<()> {
         debug_assert!(strbuf.is_empty());
         match self.skip_space() {
-            Some(b'{') => {}
-            Some(peek) => return Err(self.peek_invalid_type(peek, &"a JSON object")),
+            Some(b'{') if remaining_depth > 0 => {}
+            Some(b'{') => return perr!(self, RecursionLimitExceeded),
+            Some(peek) => {
+                return Err(self.peek_invalid_type_with_depth(
+                    peek,
+                    &"a JSON object",
+                    remaining_depth,
+                ));
+            }
             None => return perr!(self, EofWhileParsing),
         }
+        let remaining_depth = remaining_depth - 1;
 
         // deal with the empty object
         if checked {
@@ -1853,12 +1879,12 @@ where
             let key = self.parse_str(strbuf)?;
             self.parse_object_clo()?;
             if let Some(val) = mkeys.get(key.deref()) {
-                self.get_many_rec(val, out, strbuf, remain, checked)?;
+                self.get_many_rec(val, out, strbuf, remain, checked, remaining_depth)?;
                 if *remain == 0 {
                     break;
                 }
             } else if checked {
-                self.skip_one(true)?;
+                self.skip_one_with_depth(true, remaining_depth)?;
             } else {
                 // skip object,array,string at first (unchecked fast path)
                 match self.skip_space() {
@@ -1915,12 +1941,21 @@ where
         out: &mut Vec<Option<LazyValue<'de>>>,
         remain: &mut usize,
         checked: bool,
+        remaining_depth: usize,
     ) -> Result<()> {
         match self.skip_space() {
-            Some(b'[') => {}
-            Some(peek) => return Err(self.peek_invalid_type(peek, &"a JSON array")),
+            Some(b'[') if remaining_depth > 0 => {}
+            Some(b'[') => return perr!(self, RecursionLimitExceeded),
+            Some(peek) => {
+                return Err(self.peek_invalid_type_with_depth(
+                    peek,
+                    &"a JSON array",
+                    remaining_depth,
+                ));
+            }
             None => return perr!(self, EofWhileParsing),
         }
+        let remaining_depth = remaining_depth - 1;
         let mut index = 0;
         let mut visited = 0;
 
@@ -1932,13 +1967,13 @@ where
 
         loop {
             if let Some(val) = midx.get(&index) {
-                self.get_many_rec(val, out, strbuf, remain, checked)?;
+                self.get_many_rec(val, out, strbuf, remain, checked, remaining_depth)?;
                 visited += 1;
                 if *remain == 0 {
                     break;
                 }
             } else if checked {
-                self.skip_one(true)?;
+                self.skip_one_with_depth(true, remaining_depth)?;
             } else {
                 // skip object,array,string at first (unchecked fast path)
                 match self.skip_space() {
@@ -1994,12 +2029,29 @@ where
         let mut out: Vec<Option<LazyValue<'de>>> = Vec::with_capacity(tree.size());
         out.resize(tree.size(), Option::default());
         let cur = &tree.root;
-        self.get_many_rec(cur, &mut out, &mut strbuf, &mut remain, is_safe)?;
+        self.get_many_rec(
+            cur,
+            &mut out,
+            &mut strbuf,
+            &mut remain,
+            is_safe,
+            MAX_GET_MANY_DEPTH,
+        )?;
         Ok(out)
     }
 
     #[cold]
     pub fn peek_invalid_type(&mut self, peek: u8, exp: &dyn Expected) -> Error {
+        self.peek_invalid_type_with_depth(peek, exp, usize::MAX)
+    }
+
+    #[cold]
+    fn peek_invalid_type_with_depth(
+        &mut self,
+        peek: u8,
+        exp: &dyn Expected,
+        remaining_depth: usize,
+    ) -> Error {
         let err = match peek {
             b'n' => {
                 if let Err(err) = self.parse_literal("ull") {
@@ -2037,14 +2089,14 @@ where
             b'[' => {
                 self.read.backward(1);
 
-                match self.skip_one(true) {
+                match self.skip_one_with_depth(true, remaining_depth) {
                     Ok(_) => de::Error::invalid_type(Unexpected::Seq, exp),
                     Err(err) => return err,
                 }
             }
             b'{' => {
                 self.read.backward(1);
-                match self.skip_one(true) {
+                match self.skip_one_with_depth(true, remaining_depth) {
                     Ok(_) => de::Error::invalid_type(Unexpected::Map, exp),
                     Err(err) => return err,
                 }

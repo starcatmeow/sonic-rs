@@ -258,7 +258,7 @@ pub enum ErrorCode {
     #[error("JSON has non-whitespace trailing characters after the value")]
     TrailingCharacters,
 
-    #[error("Encountered nesting of JSON maps and arrays more than 128 layers deep")]
+    #[error("Encountered nesting of JSON maps and arrays more than 255 layers deep")]
     RecursionLimitExceeded,
 
     #[error("Get value from an empty object")]

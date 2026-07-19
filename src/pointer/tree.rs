@@ -88,6 +88,8 @@ pub(crate) enum PointerTreeInner {
 #[derive(Debug, Default)]
 pub(crate) struct PointerTreeNode {
     pub(crate) order: Vec<usize>,
+    // Dense among siblings in a MultiKey; unused for array-index nodes.
+    pub(crate) local_id: usize,
     pub(crate) children: PointerTreeInner,
 }
 
@@ -116,7 +118,11 @@ impl PointerTreeNode {
 
     fn insert_key(&mut self, key: &str) -> &mut Self {
         if let PointerTreeInner::Key(mkey) = &mut self.children {
-            mkey.entry(FastStr::new(key)).or_insert(Self::default())
+            let local_id = mkey.len();
+            mkey.entry(FastStr::new(key)).or_insert_with(|| Self {
+                local_id,
+                ..Self::default()
+            })
         } else {
             unreachable!()
         }

@@ -1875,10 +1875,15 @@ where
             }
         }
 
+        let mut visited = 0;
+        let mut visited_overflow = Vec::new();
         loop {
             let key = self.parse_str(strbuf)?;
             self.parse_object_clo()?;
-            if let Some(val) = mkeys.get(key.deref()) {
+            let matched = mkeys.get(key.deref()).filter(|node| {
+                Self::visit_key_once(node.local_id, &mut visited, &mut visited_overflow)
+            });
+            if let Some(val) = matched {
                 self.get_many_rec(val, out, strbuf, remain, checked, remaining_depth)?;
                 if *remain == 0 {
                     break;
@@ -1918,6 +1923,31 @@ where
         }
 
         Ok(())
+    }
+
+    #[inline]
+    fn visit_key_once(
+        local_id: usize,
+        visited: &mut usize,
+        visited_overflow: &mut Vec<usize>,
+    ) -> bool {
+        // Keep the first word inline and grow only for objects with more queried siblings.
+        let word_bits = usize::BITS as usize;
+        let word = local_id / word_bits;
+        let mask = 1usize << (local_id % word_bits);
+        if word == 0 {
+            let first = *visited & mask == 0;
+            *visited |= mask;
+            first
+        } else {
+            let index = word - 1;
+            if visited_overflow.len() <= index {
+                visited_overflow.resize(index + 1, 0);
+            }
+            let first = visited_overflow[index] & mask == 0;
+            visited_overflow[index] |= mask;
+            first
+        }
     }
 
     #[cfg(test)]

@@ -672,4 +672,63 @@ mod test {
             assert!(many[7].is_none())
         }
     }
+
+    #[test]
+    fn test_get_many_with_duplicate_keys() {
+        fn assert_many(json: &str, tree: &PointerTree, expected: &[Option<&str>]) {
+            for values in [get_many(json, tree).unwrap(), unsafe {
+                get_many_unchecked(json, tree).unwrap()
+            }] {
+                assert_eq!(
+                    values
+                        .iter()
+                        .map(|value| value.as_ref().map(|value| value.as_raw_str()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+
+        // Exact regression: a duplicate "a" must neither overwrite "a" nor hide "b".
+        let mut tree = PointerTree::new();
+        tree.add_path(["a"]);
+        tree.add_path(["b"]);
+        assert_many(r#"{"a":1,"a":2,"b":3}"#, &tree, &[Some("1"), Some("3")]);
+
+        // Escapes, repeated paths, missing descendants, and root/parent slices.
+        let json = r#"{"p":{"x":4,"x":5,"tail":6},"p":{"x":7,"y":8},"a":1,"\u0061":2,"b":3}"#;
+        let mut tree = PointerTree::new();
+        tree.add_path(pointer![]);
+        tree.add_path(["a"]);
+        tree.add_path(["a"]);
+        tree.add_path(pointer!["p", "x"]);
+        tree.add_path(pointer!["p", "y"]);
+        tree.add_path(["p"]);
+        tree.add_path(["b"]);
+        assert_many(
+            json,
+            &tree,
+            &[
+                Some(json),
+                Some("1"),
+                Some("1"),
+                Some("4"),
+                None,
+                Some(r#"{"x":4,"x":5,"tail":6}"#),
+                Some("3"),
+            ],
+        );
+
+        // Exercise the overflow bitmap with a duplicate high-ID key.
+        let mut tree = PointerTree::new();
+        for index in 0..usize::BITS {
+            let key = format!("missing{index}");
+            tree.add_path([key.as_str()]);
+        }
+        tree.add_path(["a"]);
+        tree.add_path(["b"]);
+        let mut expected = vec![None; usize::BITS as usize];
+        expected.extend([Some("1"), Some("3")]);
+        assert_many(r#"{"a":1,"a":2,"b":3}"#, &tree, &expected);
+    }
 }

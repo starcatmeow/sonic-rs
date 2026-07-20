@@ -1816,10 +1816,22 @@ where
                 status = self.skip_one_with_depth(true, remaining_depth)?.1;
             }
             PointerTreeInner::Index(midxs) => {
-                self.get_many_index(midxs, strbuf, out, remain, is_safe, remaining_depth)?
+                if ch == Some(b'[') {
+                    self.get_many_index(midxs, strbuf, out, remain, is_safe, remaining_depth)?
+                } else {
+                    // A type mismatch only makes paths below this node absent.
+                    // Consume the value so the parent can continue with sibling paths.
+                    status = self.skip_one_with_depth(true, remaining_depth)?.1;
+                }
             }
             PointerTreeInner::Key(mkeys) => {
-                self.get_many_keys(mkeys, strbuf, out, remain, is_safe, remaining_depth)?
+                if ch == Some(b'{') {
+                    self.get_many_keys(mkeys, strbuf, out, remain, is_safe, remaining_depth)?
+                } else {
+                    // A type mismatch only makes paths below this node absent.
+                    // Consume the value so the parent can continue with sibling paths.
+                    status = self.skip_one_with_depth(true, remaining_depth)?.1;
+                }
             }
         };
 
@@ -1863,13 +1875,13 @@ where
         if checked {
             match self.skip_space() {
                 Some(b'"') => {}
-                Some(b'}') => return perr!(self, GetInEmptyObject),
+                Some(b'}') => return Ok(()),
                 _ => return perr!(self, ExpectObjectKeyOrEnd),
             }
         } else {
             match self.get_next_token([b'"', b'}'], 1) {
                 Some(b'"') => {}
-                Some(b'}') => return perr!(self, GetInEmptyObject),
+                Some(b'}') => return Ok(()),
                 None => return perr!(self, EofWhileParsing),
                 Some(_) => unreachable!(),
             }
@@ -1987,10 +1999,12 @@ where
         }
         let remaining_depth = remaining_depth - 1;
         let mut index = 0;
-        let mut visited = 0;
 
         match self.skip_space_peek() {
-            Some(b']') => return perr!(self, GetInEmptyArray),
+            Some(b']') => {
+                self.skip_space();
+                return Ok(());
+            }
             Some(_) => {}
             None => return perr!(self, EofWhileParsing),
         }
@@ -1998,7 +2012,6 @@ where
         loop {
             if let Some(val) = midx.get(&index) {
                 self.get_many_rec(val, out, strbuf, remain, checked, remaining_depth)?;
-                visited += 1;
                 if *remain == 0 {
                     break;
                 }
@@ -2041,12 +2054,8 @@ where
             }
         }
 
-        // check whether remaining unknown keys
-        if visited < midx.len() {
-            perr!(self, GetIndexOutOfArray)
-        } else {
-            Ok(())
-        }
+        // Requested indices beyond the end of the array remain None.
+        Ok(())
     }
 
     pub(crate) fn get_many(

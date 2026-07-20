@@ -188,8 +188,8 @@ where
 /// The result is a `Result<Vec<Option<LazyValue>>>`. The order of the `Vec` is same as the order of
 /// the tree.
 ///
-/// If a key is unknown, the value at the corresponding position in `Vec` will be None.
-/// If json is invalid, or the field not be found, it will return a err.
+/// If a path is not found, the value at the corresponding position in `Vec` will be None.
+/// If json is invalid, it will return an error.
 ///
 /// # Safety
 /// The JSON must be valid and well-formed, otherwise it may return unexpected result.
@@ -419,8 +419,8 @@ where
 /// The result is a `Result<Vec<Option<LazyValue>>>`. The order of the `Vec` is same as the order of
 /// the tree.
 ///
-/// If a key is unknown, the value at the corresponding position in `Vec` will be None.  
-/// If json is invalid, or the field not be found, it will return a err.
+/// If a path is not found, the value at the corresponding position in `Vec` will be None.
+/// If json is invalid, it will return an error.
 ///
 /// # Examples
 /// ```
@@ -671,5 +671,65 @@ mod test {
             assert_eq!(many[6].as_ref().unwrap().as_raw_str(), "{\n                \"b\": [0, 1, true],\n                \"a\": {\n                    \"a_b\":{\n                        \"a_b_c\":\"hello, world!\"\n                    },\n                    \"a_a\": [0, 1, 2]\n                }\n            }");
             assert!(many[7].is_none())
         }
+    }
+
+    #[test]
+    fn test_get_many_missing_paths_do_not_fail_other_paths() {
+        let json = r#"{
+            "empty_object": {},
+            "empty_array": [],
+            "short_array": [1, 2],
+            "scalar_for_key": 42,
+            "scalar_for_index": 42,
+            "object_for_index": {"found": "ignored"},
+            "array_for_key": [{"found": false}],
+            "object_found": {"found": "value"},
+            "array_found": [{"found": true}]
+        }"#;
+        let mut tree = PointerTree::new();
+        tree.add_path(pointer!["empty_object", "missing"]);
+        tree.add_path(pointer!["empty_array", 0]);
+        tree.add_path(pointer!["short_array", 99]);
+        tree.add_path(pointer!["scalar_for_key", "missing"]);
+        tree.add_path(pointer!["scalar_for_index", 0]);
+        tree.add_path(pointer!["object_for_index", 0]);
+        tree.add_path(pointer!["array_for_key", "missing"]);
+        tree.add_path(pointer!["object_found", "found"]);
+        tree.add_path(pointer!["array_found", 0, "found"]);
+
+        fn assert_results(values: Vec<Option<LazyValue<'_>>>) {
+            assert!(values[..7].iter().all(Option::is_none));
+            assert_eq!(values[7].as_ref().unwrap().as_raw_str(), r#""value""#);
+            assert_eq!(values[8].as_ref().unwrap().as_raw_str(), "true");
+        }
+
+        assert_results(get_many(json, &tree).unwrap());
+        assert_results(unsafe { get_many_unchecked(json, &tree).unwrap() });
+    }
+
+    #[test]
+    fn test_get_many_keeps_parent_value_on_descendant_type_mismatch() {
+        let json = r#"{"value": 42, "found": true}"#;
+        let mut tree = PointerTree::new();
+        tree.add_path(pointer!["value"]);
+        tree.add_path(pointer!["value", "missing"]);
+        tree.add_path(pointer!["found"]);
+
+        for values in [get_many(json, &tree).unwrap(), unsafe {
+            get_many_unchecked(json, &tree).unwrap()
+        }] {
+            assert_eq!(values[0].as_ref().unwrap().as_raw_str(), "42");
+            assert!(values[1].is_none());
+            assert_eq!(values[2].as_ref().unwrap().as_raw_str(), "true");
+        }
+    }
+
+    #[test]
+    fn test_get_many_missing_path_does_not_hide_invalid_json() {
+        let mut tree = PointerTree::new();
+        tree.add_path(pointer!["bad", "missing"]);
+        tree.add_path(pointer!["found"]);
+
+        assert!(get_many(r#"{"bad": truX, "found": true}"#, &tree).is_err());
     }
 }
